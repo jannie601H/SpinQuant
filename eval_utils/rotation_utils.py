@@ -22,6 +22,7 @@ from utils.hadamard_utils import (
 )
 from utils.utils import HadamardTransform
 from utils.rotation_groups import checkpoint_groupnum, rotation_group_indices
+from utils.residual_rotation import LowRankResidualRotation
 
 
 def random_orthogonal_matrix(size, device):
@@ -123,6 +124,7 @@ def rotate_ov_proj(layer, head_num, head_dim, R2=None):
 @torch.no_grad()
 def rotate_model(model, args):
     layerwise = getattr(args, "layerwise", False)
+    transition_rank = getattr(args, "transition_rank", None)
     if args.optimized_rotation_path is not None:
         checkpoint = torch.load(args.optimized_rotation_path, map_location="cpu", weights_only=True)
     else:
@@ -131,6 +133,8 @@ def rotate_model(model, args):
     config = model.config
     num_heads = config.num_attention_heads
     model_dim = config.hidden_size
+    if transition_rank is not None and not 0 <= transition_rank <= model_dim:
+        raise ValueError(f"transition_rank must be between 0 and hidden size ({model_dim})")
     head_dim = model_dim // num_heads
     num_layers = len(model.model.layers)
     groupnum = checkpoint_groupnum(checkpoint, num_layers, getattr(args, "groupnum", None), layerwise)
@@ -174,8 +178,21 @@ def rotate_model(model, args):
         rotate_ov_proj(layer, num_heads, head_dim, R2=R2)
         dtype = layer.self_attn.q_proj.weight.dtype
         device = layer.self_attn.q_proj.weight.device
-        layer.attn_residual_rotation = (A.T @ B).to(device=device, dtype=dtype) if attn_transition else None
-        layer.mlp_residual_rotation = (B.T @ A_next).to(device=device, dtype=dtype) if mlp_transition else None
+        for name, source, target, enabled in (
+            ("attn", A, B, attn_transition),
+            ("mlp", B, A_next, mlp_transition),
+        ):
+            dense = low_rank = None
+            if enabled and transition_rank != 0:
+                transition = source.T @ target
+                if transition_rank is None:
+                    dense = transition.to(device=device, dtype=dtype)
+                else:
+                    low_rank = LowRankResidualRotation.from_transition(
+                        transition, transition_rank, device=device, dtype=dtype
+                    )
+            setattr(layer, f"{name}_residual_rotation", dense)
+            setattr(layer, f"{name}_low_rank_rotation", low_rank)
         A = A_next
     # last residual rotation for the head
     rotate_head(model, A)

@@ -79,6 +79,10 @@ def parser_gen():
         default=False, 
         help="Legacy A/B rotations with an independent final output rotation. Use --groupnum for new experiments.",
     )
+    parser.add_argument(
+        "--transition_rank", type=int, nargs="?", const=32, default=None,
+        help="PTQ residual transition rank: omitted=dense, flag alone=32 (ReSpinQuant), 0=identity.",
+    )
     
     parser.add_argument(
         "--rotation_seed",
@@ -263,6 +267,13 @@ def parser_gen():
 
     if args.groupnum is not None and args.groupnum < 1:
         parser.error("--groupnum must be positive")
+    if args.transition_rank is not None:
+        if args.transition_rank < 0:
+            parser.error("--transition_rank must be nonnegative")
+        if not args.rotate:
+            parser.error("--transition_rank requires --rotate")
+        if args.export_to_et:
+            parser.error("--transition_rank is not supported by ExecuTorch export")
 
     # assert (
     #     args.a_groupsize == args.w_groupsize

@@ -113,6 +113,39 @@ final rotation (33 matrices for the 1B model). It cannot be combined with
 `--groupnum`; new `--groupnum 32` experiments use 32 matrices. With neither option
 nor grouped checkpoint metadata, the Python entry points retain legacy global R1.
 
+### ReSpinQuant subspace residual rotation
+
+PTQ supports the inference-time approximation from ReSpinQuant Section 3.3
+(Equations 5–11). It computes the leading singular vectors of `T - I`, projects
+`T` into that subspace, and obtains an orthogonal factor via polar decomposition.
+Only the subspace basis and correction matrix are retained for inference.
+The existing full-size rotation training and `R.bin` checkpoint format are used.
+
+Pass `--transition_rank 32` to `ptq.py` together with `--rotate` and the trained
+rotation checkpoint. Omitting the option uses the original dense transition;
+`--transition_rank 0` uses the identity ablation. The option can also be used
+without a value to select the paper's rank 32 default.
+
+The default experiment configuration compares dense and rank-32 transitions
+with 32 groups at both 4-bit and 3-bit quantization, and includes a 4-bit
+global rotation control (one group). Rotations are trained for 100 steps at
+a learning rate of 15, once per paired condition and once for the global
+control. Each dense/rank-32 pair evaluates the same newly learned rotations:
+
+```bash
+python scripts/run_experiments.py --dry-run
+python scripts/run_experiments.py
+```
+
+`EXPERIMENTS` accepts a `rotation_checkpoint` path for evaluation-only runs
+or a `learning_rate` for training followed by evaluation. Use `paired_with`
+to share a preceding experiment's newly trained rotations in the same run.
+If only the paired experiment is selected, it trains its own rotations.
+Set `transition_rank`
+per experiment or override it with `--transition-rank`. The experiment runner
+records the requested rank, checkpoint path, PPL, and timing in `summary.csv`
+and `result.json`.
+
 CPU regression checks (using the environment with the project dependencies):
 `python -m unittest discover -s tests -v`.
 
