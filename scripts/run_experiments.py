@@ -118,7 +118,16 @@ EXPERIMENTS = {
         "groupnum": 64,
         "learning_rate": 15,
         "transition_rank": 4096,
-    }
+    },
+    "3bit_dense": {
+        "model": "meta-llama/Llama-3-8B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "groupnum": 64,
+        "learning_rate": 15,
+        "transition_rank": None,
+    },
 }
 
 TIMING_LOG_FIELDS = {
