@@ -161,7 +161,7 @@ def parse_args(argv=None):
         help="Override the configured PTQ transition rank (flag alone for rank 32, 0 for identity)",
     )
     parser.add_argument(
-        "--kv-groupsize", type=int, default=64,
+        "--kv-groupsize", type=int, default=128,
         help="Existing default: 64. K requires the model head dimension or -1 (token-wise).",
     )
     parser.add_argument(
