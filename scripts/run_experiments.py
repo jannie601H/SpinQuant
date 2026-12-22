@@ -57,7 +57,7 @@ RUN_TIMEZONE = timezone(timedelta(hours=9), "KST")
 # transition_rank: None은 dense, 0은 identity, 양수는 low-rank입니다.
 EXPERIMENTS = {
     "3bit_rank0": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -66,7 +66,7 @@ EXPERIMENTS = {
         "transition_rank": 0,
     },
     "3bit_rank8": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -75,7 +75,7 @@ EXPERIMENTS = {
         "transition_rank": 8,
     },
     "3bit_rank16": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -84,7 +84,7 @@ EXPERIMENTS = {
         "transition_rank": 16,
     },
     "3bit_rank32": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -93,7 +93,7 @@ EXPERIMENTS = {
         "transition_rank": 32,
     },
     "3bit_rank64": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -102,7 +102,7 @@ EXPERIMENTS = {
         "transition_rank": 64,
     },
     "3bit_rank128": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -111,7 +111,7 @@ EXPERIMENTS = {
         "transition_rank": 128,
     },
     "3bit_rank4096": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
@@ -120,7 +120,7 @@ EXPERIMENTS = {
         "transition_rank": 4096,
     },
     "3bit_dense": {
-        "model": "meta-llama/Llama-3-8B",
+        "model": "meta-llama/Meta-Llama-3-8B",
         "w_bits": 3,
         "a_bits": 3,
         "kv_bits": 3,
