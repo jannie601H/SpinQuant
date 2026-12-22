@@ -7,8 +7,9 @@ Use the Python environment containing SpinQuant's dependencies:
     python scripts/run_experiments.py --dry-run
     python scripts/run_experiments.py --experiments dense_4bit rank32_4bit --dry-run
 
-Remove --dry-run to execute. CUDA_VISIBLE_DEVICES selects the GPU; each stage
-uses one torchrun worker. Without --experiments, every configured entry runs.
+Remove --dry-run to execute. CUDA_VISIBLE_DEVICES selects the GPUs. Use
+--train-gpus N for FSDP rotation training on N GPUs; PTQ uses one GPU.
+Without --experiments, every configured entry runs.
 Each invocation creates result/experiment(YYYYMMDD_HHMMSS), using Korea time.
 It contains a subdirectory per experiment and one summary.csv for that invocation.
 --results-dir changes the parent directory containing these run folders.
@@ -157,12 +158,16 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=0, help="Rotation/PTQ seed (Trainer seed stays 42)")
     parser.add_argument("--eval-batch-size", type=int, default=4)
     parser.add_argument(
+        "--train-gpus", type=int, default=1,
+        help="Number of GPUs for rotation training; values greater than 1 enable FSDP",
+    )
+    parser.add_argument(
         "--transition-rank", type=int, nargs="?", const=32, default=None,
         help="Override the configured PTQ transition rank (flag alone for rank 32, 0 for identity)",
     )
     parser.add_argument(
         "--kv-groupsize", type=int, default=128,
-        help="Existing default: 64. K requires the model head dimension or -1 (token-wise).",
+        help="Default: %(default)s. K requires the model head dimension or -1 (token-wise).",
     )
     parser.add_argument(
         "--results-dir", type=Path, default=ROOT / "result",
@@ -174,6 +179,8 @@ def parse_args(argv=None):
         parser.error("--seed must be between 0 and 2**32 - 1")
     if args.eval_batch_size < 1:
         parser.error("--eval-batch-size must be positive")
+    if args.train_gpus < 1:
+        parser.error("--train-gpus must be positive")
     if args.transition_rank is not None and args.transition_rank < 0:
         parser.error("--transition-rank must be nonnegative")
     if args.kv_groupsize != -1 and args.kv_groupsize < 1:
@@ -282,6 +289,7 @@ def commands(config, directory, args):
     # Use this interpreter for both torchrun and its worker, so the active
     # environment supplies all dependencies. --standalone allocates a free port.
     launcher = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1", "--nproc_per_node=1"]
+    train_launcher = launcher[:-1] + [f"--nproc_per_node={args.train_gpus}"]
     layout = (
         ["--groupnum", str(config["groupnum"])]
         if "groupnum" in config else
@@ -301,7 +309,7 @@ def commands(config, directory, args):
     stages = {}
     rotation = config.get("rotation_checkpoint", directory / "R.bin")
     if "rotation_checkpoint" not in config:
-        stages["train"] = launcher + [str(ROOT / "optimize_rotation.py")] + common + [
+        stages["train"] = train_launcher + [str(ROOT / "optimize_rotation.py")] + common + [
             "--w_bits", "16",
             "--output_rotation_path", str(directory),
             "--output_dir", str(directory / "output"),
@@ -312,6 +320,11 @@ def commands(config, directory, args):
             "--gradient_checkpointing", "True", "--max_steps", str(MAX_STEPS),
             "--save_strategy", "no", "--disable_tqdm", "True",
         ]
+        if args.train_gpus > 1:
+            stages["train"] += [
+                "--fsdp", "full_shard auto_wrap",
+                "--fsdp_transformer_layer_cls_to_wrap", "LlamaDecoderLayer",
+            ]
     evaluate = launcher + [str(ROOT / "ptq.py")] + common + [
         "--w_bits", str(config["w_bits"]), "--no-w_rtn",
         "--output_dir", str(directory / "eval_output"),
@@ -465,7 +478,7 @@ def run_experiment(config, directory, args, version):
             "weight_quantization": "gptq" if config["w_bits"] < 16 else "none",
             "calibration_samples": 128,
         },
-        "settings": {"trainer_seed": 42, "kv_groupsize": args.kv_groupsize},
+        "settings": {"trainer_seed": 42, "kv_groupsize": args.kv_groupsize, "train_gpus": args.train_gpus},
         "code": version, "python": sys.executable,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }

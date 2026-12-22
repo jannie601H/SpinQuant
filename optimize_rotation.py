@@ -43,6 +43,7 @@ class RotateModule(nn.Module):
 
 
 def train() -> None:
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=8))
     model_args, training_args, ptq_args = process_args_ptq()
     local_rank = get_local_rank()
@@ -136,10 +137,14 @@ def train() -> None:
     ]
 
     model.seqlen = training_args.model_max_length
-    optimizer = SGDG(trainable_parameters, lr=training_args.learning_rate, stiefel=True)
+    use_fsdp = bool(training_args.fsdp)
+    optimizer = SGDG(
+        trainable_parameters, lr=training_args.learning_rate, stiefel=True,
+        qr_seed=training_args.seed if use_fsdp else None,
+    )
     MyTrainer = Trainer
-    # Use FSDP for 70B rotation training
-    if training_args.fsdp != "" and training_args.fsdp != []:
+    # Use FSDP to shard the frozen model during rotation training.
+    if use_fsdp:
         MyTrainer = FSDPTrainer
 
     trainer = MyTrainer(
@@ -162,7 +167,7 @@ def train() -> None:
     rotation_training_time = end_time - start_time
     log.info("Rotation training time is: {} seconds".format(rotation_training_time))
 
-    if training_args.fsdp != "" and training_args.fsdp != []:
+    if use_fsdp:
         cpu_state = pt_fsdp_state_dict(trainer.model)
     else:
         cpu_state = trainer.model.state_dict()

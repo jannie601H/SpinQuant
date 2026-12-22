@@ -560,12 +560,36 @@ class FSDPTrainer(Trainer):
                     axis_names=("fsdp", "tensor"),
                 )
             )
-        # Do not wrap rotation matrix
-        self.accelerator.state.fsdp_plugin.ignored_modules = [model.R1] + [
+        # SGDG requires complete 2-D matrices on each rank. Shard the frozen
+        # model weights and keep all trainable rotations replicated.
+        rotation_modules = [
+            module for module in (model.R1, model.A, model.B, model.Q)
+            if module is not None
+        ] + [
             layer.self_attn.R2 for layer in model.model.layers
         ]
+        self.accelerator.state.fsdp_plugin.ignored_modules = rotation_modules
+        self.rotation_parameters = [
+            parameter for module in rotation_modules for parameter in module.parameters()
+        ]
+        with torch.no_grad():
+            for parameter in self.rotation_parameters:
+                torch.distributed.broadcast(parameter, src=0)
         # use_orig_params because part of the model is freezed
         self.accelerator.state.fsdp_plugin.use_orig_params = True
+
+    def training_step(self, model, inputs, *args, **kwargs):
+        loss = super().training_step(model, inputs, *args, **kwargs)
+        # FSDP does not reduce gradients for ignored modules. Average them
+        # before Trainer clips gradients or steps SGDG. Previously accumulated
+        # gradients are already identical across ranks, so averaging again
+        # also preserves gradient accumulation across microbatches.
+        world_size = torch.distributed.get_world_size()
+        for parameter in self.rotation_parameters:
+            if parameter.grad is not None:
+                torch.distributed.all_reduce(parameter.grad)
+                parameter.grad.div_(world_size)
+        return loss
 
     def create_optimizer_and_scheduler(self, num_training_steps: int):
         """
