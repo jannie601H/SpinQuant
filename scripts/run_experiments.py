@@ -28,9 +28,7 @@ Trainer's separate seed remains its existing default of 42.
 
 import argparse
 import csv
-from curses import meta
 from datetime import datetime, timedelta, timezone
-import fcntl
 import importlib.util
 import json
 import math
@@ -57,78 +55,70 @@ RUN_TIMEZONE = timezone(timedelta(hours=9), "KST")
 # paired_with는 같은 실행에서 먼저 학습한 실험의 R.bin을 공유합니다.
 # transition_rank: None은 dense, 0은 identity, 양수는 low-rank입니다.
 EXPERIMENTS = {
-    "3bit_rank0": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_global": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 1,
         "learning_rate": 15,
-        "transition_rank": 0,
     },
-    "3bit_rank8": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_gsize2": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 2,
         "learning_rate": 15,
-        "transition_rank": 8,
     },
-    "3bit_rank16": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_gsize4": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 4,
         "learning_rate": 15,
-        "transition_rank": 16,
     },
-    "3bit_rank32": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_gsize7": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 7,
         "learning_rate": 15,
-        "transition_rank": 32,
     },
-    "3bit_rank64": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_gsize8": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 8,
         "learning_rate": 15,
-        "transition_rank": 64,
     },
-    "3bit_rank128": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_gsize14": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 14,
         "learning_rate": 15,
-        "transition_rank": 128,
     },
-    "3bit_rank4096": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_gsize28": {  
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 28,
         "learning_rate": 15,
-        "transition_rank": 4096,
     },
-    "3bit_dense": {
-        "model": "meta-llama/Meta-Llama-3-8B",
-        "w_bits": 3,
-        "a_bits": 3,
-        "kv_bits": 3,
-        "groupnum": 64,
+    "PCA_4bit_layerwise": {
+        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "layerwise": True,
         "learning_rate": 15,
-        "transition_rank": None,
-    },
+    }
 }
 
 TIMING_LOG_FIELDS = {
@@ -351,30 +341,12 @@ def write_result(directory, result):
 
 def append_summary(results_dir, result):
     row = {key: result["conditions"].get(key, result.get(key)) for key in SUMMARY_FIELDS}
-    with (results_dir / "summary.csv").open("a+", newline="", encoding="utf-8") as output:
-        # Keep header and rows intact if separate runners share this directory.
-        fcntl.flock(output, fcntl.LOCK_EX)
-        output.seek(0)
-        reader = csv.DictReader(output)
-        previous_fields = reader.fieldnames
-        # Preserve old rows and any extra columns when adding timing fields.
-        fields = SUMMARY_FIELDS + [key for key in (previous_fields or []) if key not in SUMMARY_FIELDS]
-        if previous_fields and previous_fields != fields:
-            previous_rows = list(reader)
-            if any(None in old_row or any(value is None for value in old_row.values())
-                   for old_row in previous_rows):
-                raise ValueError("summary.csv has malformed rows; refusing to rewrite it")
-            output.seek(0)
-            output.truncate()
-            migrated_writer = csv.DictWriter(output, fieldnames=fields)
-            migrated_writer.writeheader()
-            migrated_writer.writerows(previous_rows)
-        output.seek(0, os.SEEK_END)
-        writer = csv.DictWriter(output, fieldnames=fields)
+    # Every invocation owns its run directory and writes rows sequentially.
+    with (results_dir / "summary.csv").open("a", newline="", encoding="utf-8") as output:
+        writer = csv.DictWriter(output, fieldnames=SUMMARY_FIELDS)
         if output.tell() == 0:
             writer.writeheader()
         writer.writerow(row)
-        output.flush()
 
 
 def code_version():
