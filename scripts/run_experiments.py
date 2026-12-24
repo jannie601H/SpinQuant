@@ -5,12 +5,13 @@ Edit EXPERIMENTS below to specify each experiment's complete conditions.
 Use the Python environment containing SpinQuant's dependencies:
 
     python scripts/run_experiments.py --dry-run
+    python scripts/run_experiments.py --pca-only --dry-run
     python scripts/run_experiments.py --experiments baseline_1B_4bit --dry-run
 
 Remove --dry-run to execute. All stages use the first GPU listed in
 CUDA_VISIBLE_DEVICES (default 0). Run this script directly with Python.
-Without --experiments, run all ten Llama-3.2-1B experiments (4 and 3 bits):
-layer-wise, uniform groups of 2/4/8 blocks, and global. Use --no-latency to skip generation.
+Without --experiments, run all 16 Llama-3.2-1B experiments (4 and 3 bits):
+layer-wise, uniform, global and PCA + DP. Use --no-latency to skip generation.
 Each invocation creates result/experiment(YYYYMMDD_HHMMSS), using Korea time.
 It contains a subdirectory per experiment and one summary.csv for that invocation.
 --results-dir changes the parent directory containing these run folders.
@@ -41,14 +42,18 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 from utils.single_gpu import configure_single_gpu
+from utils.rotation_groups import validate_group_boundaries
 
 MAX_STEPS = 100
+PCA_TOP_K = 16
+CALIBRATION_SAMPLES = 128  # Shared by PCA and GPTQ.
 RUN_TIMEZONE = timezone(timedelta(hours=9), "KST")
 
 # 아래 순서대로 실행합니다. gsize는 그룹당 블록 수, groupnum은 그룹 개수입니다.
@@ -152,6 +157,72 @@ EXPERIMENTS = {
         "learning_rate": 15,
         "transition_rank": 32,
     },
+
+    # PCA + DP · 평균 2블록씩 16개 그룹
+    "pca_1B_4bit_gsize2": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "grouping_method": "pca",
+        "groupnum": 16,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "pca_1B_3bit_gsize2": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "grouping_method": "pca",
+        "groupnum": 16,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+
+    # PCA + DP · 평균 4블록씩 8개 그룹
+    "pca_1B_4bit_gsize4": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "grouping_method": "pca",
+        "groupnum": 8,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "pca_1B_3bit_gsize4": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "grouping_method": "pca",
+        "groupnum": 8,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+
+    # PCA + DP · 평균 8블록씩 4개 그룹
+    "pca_1B_4bit_gsize8": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "grouping_method": "pca",
+        "groupnum": 4,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "pca_1B_3bit_gsize8": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "grouping_method": "pca",
+        "groupnum": 4,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
 }
 
 TIMING_LOG_FIELDS = {
@@ -172,11 +243,16 @@ LATENCY_FIELDS = [
     for stat in ("mean", "median", "p95", "std")
 ] + ["generation_peak_allocated_gib", "low_rank_transitions"]
 
+PCA_FIELDS = [
+    "pca_analysis_dir", "pca_grouping_file", "pca_top_k", "pca_seconds", "pca_peak_allocated_gib",
+    "dp_seconds", "dp_cost", "uniform_cost", "group_boundaries", "group_sizes",
+]
+
 SUMMARY_FIELDS = [
     "experiment", "model", "w_bits", "a_bits", "kv_bits", "groupnum", "layerwise",
     "learning_rate", "max_steps", "seed", "transition_rank", "cuda_visible_devices", "status", "final_ppl",
     "started_at", "finished_at", "duration_seconds", *TIMING_FIELDS, *LATENCY_FIELDS,
-    "rotation_path", "result_dir", "error",
+    "grouping_method", *PCA_FIELDS, "rotation_path", "result_dir", "error",
 ]
 
 
@@ -184,7 +260,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--pca-only", action="store_true", help="Run only the PCA + DP configurations")
+    selection.add_argument(
         "--experiments", nargs="+", choices=list(EXPERIMENTS), metavar="NAME",
         help="Run only these names, in EXPERIMENTS order (default: all entries)",
     )
@@ -208,6 +286,10 @@ def parse_args(argv=None):
     )
     parser.add_argument("--dry-run", action="store_true", help="Print commands without running or writing files")
     args = parser.parse_args(argv)
+    if args.pca_only:
+        args.experiments = [name for name, cfg in EXPERIMENTS.items() if cfg.get("grouping_method") == "pca"]
+        if not args.experiments:
+            parser.error("No PCA experiments configured")
     if not 0 <= args.seed < 2**32:
         parser.error("--seed must be between 0 and 2**32 - 1")
     if args.eval_batch_size < 1:
@@ -224,7 +306,7 @@ def parse_args(argv=None):
 
 def conditions(args):
     required = {"model", "w_bits", "a_bits", "kv_bits"}
-    optional = {"transition_rank", "paired_with"}
+    optional = {"transition_rank", "paired_with", "grouping_method"}
     selected = set(args.experiments or EXPERIMENTS)
     if not selected:
         raise ValueError("EXPERIMENTS is empty; define at least one experiment")
@@ -243,7 +325,7 @@ def conditions(args):
         if not expected <= set(definition) <= expected | optional:
             raise ValueError(
                 f"{name}: specify {', '.join(sorted(required))}, exactly one of groupnum or layerwise, "
-                "exactly one of learning_rate or rotation_checkpoint, and optionally transition_rank or paired_with"
+                "exactly one of learning_rate or rotation_checkpoint, and optionally grouping_method, transition_rank or paired_with"
             )
         config = dict(definition, name=name, max_steps=MAX_STEPS if rotation_source == "learning_rate" else None,
                       seed=args.seed)
@@ -258,6 +340,10 @@ def conditions(args):
         for field in ("w_bits", "a_bits", "kv_bits"):
             if type(config[field]) is not int or not 2 <= config[field] <= 16:
                 raise ValueError(f"{name}: {field} must be an integer between 2 and 16")
+        if "grouping_method" in config and (
+            "groupnum" not in config or config["grouping_method"] not in ("uniform", "pca")
+        ):
+            raise ValueError(f"{name}: grouping_method must be uniform or pca and requires groupnum")
         if "groupnum" in config:
             if type(config["groupnum"]) is not int or config["groupnum"] < 1:
                 raise ValueError(f"{name}: groupnum must be a positive integer")
@@ -287,8 +373,9 @@ def conditions(args):
                     or "paired_with" in source_definition
                     or rotation_source != "learning_rate"):
                 raise ValueError(f"{name}: paired_with must name an earlier training experiment")
-            training_fields = set(definition) - optional
-            if (training_fields != set(source_definition) - optional
+            eval_only = {"transition_rank", "paired_with"}
+            training_fields = set(definition) - eval_only
+            if (training_fields != set(source_definition) - eval_only
                     or any(definition[field] != source_definition[field] for field in training_fields)):
                 raise ValueError(f"{name}: paired experiments must have matching training conditions")
             if source not in selected:
@@ -321,12 +408,59 @@ def create_run_directory(results_dir, dry_run=False):
         index += 1
 
 
+def pca_directory(config, run_directory):
+    # Seeds and calibration settings are shared by every experiment in a run.
+    model = quote(config["model"], safe="")
+    return run_directory / "pca_analysis" / f"{model}_seed{config['seed']}_k{PCA_TOP_K}_n{CALIBRATION_SAMPLES}"
+
+
+def pca_command(config, experiments, run_directory):
+    folder = pca_directory(config, run_directory)
+    counts = sorted({
+        item["groupnum"] for item in experiments
+        if item.get("grouping_method") == "pca" and pca_directory(item, run_directory) == folder
+    })
+    return [
+        sys.executable, str(ROOT / "scripts/analyze_pca.py"), "--model", config["model"],
+        "--seed", str(config["seed"]), "--top-k", str(PCA_TOP_K),
+        "--nsamples", str(CALIBRATION_SAMPLES), "--output-dir", str(folder),
+        "--groupnums", *map(str, counts),
+    ]
+
+
+def grouping_path(config, run_directory):
+    return pca_directory(config, run_directory) / f"groupnum_{config['groupnum']}" / "grouping.json"
+
+
+def read_pca_results(config, run_directory):
+    folder = pca_directory(config, run_directory)
+    calibration = json.loads((folder / "calibration.json").read_text(encoding="utf-8"))
+    grouping = json.loads(grouping_path(config, run_directory).read_text(encoding="utf-8"))
+    boundaries = grouping["group_boundaries"]
+    validate_group_boundaries(boundaries, calibration["num_blocks"] // 2)
+    if (
+        calibration["model"] != config["model"] or calibration["seed"] != config["seed"]
+        or calibration["pca_top_k"] != PCA_TOP_K or calibration["nsamples"] != CALIBRATION_SAMPLES
+        or calibration["seqlen"] != 2048
+        or any(grouping[key] != calibration[key] for key in ("model", "num_blocks", "pca_top_k", "token_sha256"))
+        or grouping["groupnum"] != config["groupnum"] or len(boundaries) != config["groupnum"] - 1
+    ):
+        raise ValueError("PCA analysis does not match the requested experiment")
+    return {
+        "pca_analysis_dir": str(folder),
+        "pca_grouping_file": str(grouping_path(config, run_directory)),
+        **{key: calibration[key] for key in ("pca_top_k", "pca_seconds", "pca_peak_allocated_gib")},
+        **{key: grouping[key] for key in ("dp_seconds", "dp_cost", "uniform_cost", "group_boundaries", "group_sizes")},
+    }
+
+
 def commands(config, directory, args):
-    layout = (
-        ["--groupnum", str(config["groupnum"])]
-        if "groupnum" in config else
-        ["--layerwise" if config["layerwise"] else "--no-layerwise"]
-    )
+    if config.get("grouping_method") == "pca":
+        layout = ["--pca_grouping", str(grouping_path(config, directory.parent))]
+    elif "groupnum" in config:
+        layout = ["--groupnum", str(config["groupnum"])]
+    else:
+        layout = ["--layerwise" if config["layerwise"] else "--no-layerwise"]
     common = [
         "--input_model", config["model"],
         "--model_max_length", "2048", "--fp16", "False", "--bf16", "True",
@@ -353,7 +487,7 @@ def commands(config, directory, args):
             "--save_strategy", "no", "--disable_tqdm", "True",
         ]
     evaluate = [sys.executable, str(ROOT / "ptq.py")] + common + [
-        "--w_bits", str(config["w_bits"]), "--no-w_rtn",
+        "--w_bits", str(config["w_bits"]), "--no-w_rtn", "--nsamples", str(CALIBRATION_SAMPLES),
         "--output_dir", str(directory / "eval_output"),
         "--logging_dir", str(directory / "eval_logs"),
         "--do_train", "False", "--do_eval", "True",
@@ -474,13 +608,16 @@ def read_timings(directory):
     return timings
 
 
-def run_experiment(config, directory, args, version):
+def run_experiment(config, directory, args, version, pca_error=None):
     directory.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
     stage_commands = commands(config, directory, args)
     stage = "train" if "train" in stage_commands else "eval"
     result = {
         "experiment": config["name"], "conditions": config,
+        "grouping_method": config.get("grouping_method") or (
+            "layerwise" if config.get("layerwise") else "global" if config.get("groupnum", 1) == 1 else "uniform"
+        ),
         "status": "training" if stage == "train" else "evaluating", "final_ppl": None, "error": None,
         "started_at": now(), "finished_at": None, "duration_seconds": None,
         **dict.fromkeys(TIMING_FIELDS + LATENCY_FIELDS),
@@ -492,7 +629,7 @@ def run_experiment(config, directory, args, version):
             "split": "test", "sequence_length": 2048,
             "batch_size": args.eval_batch_size,
             "weight_quantization": "gptq" if config["w_bits"] < 16 else "none",
-            "calibration_samples": 128,
+            "calibration_samples": CALIBRATION_SAMPLES,
         },
         "settings": {"trainer_seed": 42, "kv_groupsize": config["kv_groupsize"]},
         "code": version, "python": sys.executable,
@@ -500,6 +637,13 @@ def run_experiment(config, directory, args, version):
     }
     write_result(directory, result)
     try:
+        if config.get("grouping_method") == "pca":
+            stage = "pca"
+            if pca_error:
+                raise RuntimeError(pca_error)
+            result.update(read_pca_results(config, directory.parent))
+            write_result(directory, result)
+            stage = "train" if "train" in stage_commands else "eval"
         if stage == "train":
             code = run_stage(result["commands"][stage], directory / "train.log", stage)
             result["return_codes"][stage] = code
@@ -538,7 +682,7 @@ def run_experiment(config, directory, args, version):
     except KeyboardInterrupt:
         result["status"] = "interrupted"
         result["error"] = f"Interrupted during {stage}"
-    except (OSError, ValueError, RuntimeError, KeyError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         result["status"] = f"{stage}_failed"
         result["error"] = str(error)
     finally:
@@ -566,17 +710,35 @@ def main(argv=None):
     run_directory = create_run_directory(args.results_dir, dry_run=args.dry_run)
     print(f"CUDA_VISIBLE_DEVICES={device} | {len(experiments)} experiments | results={run_directory}", flush=True)
     failed = 0
+    analyses = {}
     for index, config in enumerate(experiments, 1):
         directory = run_directory / config["name"]
         if "paired_with" in config:
             config = dict(config, rotation_checkpoint=str(run_directory / config["paired_with"] / "R.bin"),
                           max_steps=None)
         print(f"[{index}/{len(experiments)}] {directory.name}", flush=True)
+        pca_error = None
+        if config.get("grouping_method") == "pca":
+            folder = pca_directory(config, run_directory)
+            if folder not in analyses:
+                command = pca_command(config, experiments, run_directory)
+                analyses[folder] = None
+                if args.dry_run:
+                    print(f"  pca: {shlex.join(command)}")
+                else:
+                    log_path = folder.parent / f"{folder.name}.log"
+                    try:
+                        folder.parent.mkdir(exist_ok=True)
+                        if run_stage(command, log_path, "pca") != 0:
+                            analyses[folder] = f"PCA calibration failed; see {log_path}"
+                    except OSError as error:
+                        analyses[folder] = str(error)
+            pca_error = analyses[folder]
         if args.dry_run:
             for stage, command in commands(config, directory, args).items():
                 print(f"  {stage}: {shlex.join(command)}")
             continue
-        status = run_experiment(config, directory, args, version)
+        status = run_experiment(config, directory, args, version, pca_error)
         if status == "interrupted":
             return 130
         failed += status != "success"

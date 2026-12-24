@@ -8,6 +8,7 @@
 # This code is based on QuaRot(https://github.com/spcl/QuaRot/tree/main/quarot).
 # Licensed under Apache License 2.0.
 
+import hashlib
 import random
 from typing import Any, Dict
 
@@ -16,7 +17,16 @@ import torch
 import transformers
 
 
-def get_wikitext2(nsamples=128, seed=0, seqlen=2048, model="", tokenizer=None, eval_mode=False):
+def calibration_digest(loader):
+    """Hash the ordered GPTQ token IDs, excluding target masks."""
+    digest = hashlib.sha256()
+    for inputs, _ in loader:
+        digest.update(inputs.numpy().astype("<i8", copy=False).tobytes())
+    return digest.hexdigest()
+
+
+def get_wikitext2(nsamples=128, seed=0, seqlen=2048, model="", tokenizer=None, eval_mode=False,
+                  calibration_metadata=None):
     if tokenizer is None:
         tokenizer = transformers.AutoTokenizer.from_pretrained(model, use_fast=False)
 
@@ -31,15 +41,24 @@ def get_wikitext2(nsamples=128, seed=0, seqlen=2048, model="", tokenizer=None, e
             "train"
         ]
         trainenc = tokenizer("\n\n".join(traindata["text"]), return_tensors="pt")
-        random.seed(seed)
+        rng = random.Random(seed)
         trainloader = []
+        offsets = []
         for _ in range(nsamples):
-            i = random.randint(0, trainenc.input_ids.shape[1] - seqlen - 1)
+            i = rng.randint(0, trainenc.input_ids.shape[1] - seqlen - 1)
+            offsets.append(i)
             j = i + seqlen
             inp = trainenc.input_ids[:, i:j]
             tar = inp.clone()
             tar[:, :-1] = -100
             trainloader.append((inp, tar))
+        if calibration_metadata is not None:
+            calibration_metadata.update(
+                dataset="Salesforce/wikitext", subset="wikitext-2-raw-v1", split="train",
+                dataset_fingerprint=getattr(traindata, "_fingerprint", None),
+                tokenizer=type(tokenizer).__name__, seed=seed, nsamples=nsamples, seqlen=seqlen,
+                token_offsets=offsets, token_sha256=calibration_digest(trainloader),
+            )
         return trainloader
 
 

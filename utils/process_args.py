@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import argparse
+import json
+from pathlib import Path
 import transformers
+from utils.rotation_groups import validate_group_boundaries
 
 
 @dataclass
@@ -65,6 +68,15 @@ def parser_gen():
     )
 
     rotation_layout = parser.add_mutually_exclusive_group()
+    rotation_layout.add_argument(
+        "--pca_grouping", type=Path, help="Use the exact boundaries from a PCA grouping.json."
+    )
+    rotation_layout.add_argument(
+        "--group_boundaries", type=int, nargs="*", default=None, metavar="BLOCK",
+        help="Zero-based Attention/MLP block indices AFTER which to split, in increasing order. "
+             "Example: --group_boundaries 3 4 5 creates four groups. "
+             "An empty list creates one group; final output shares the last group.",
+    )
     rotation_layout.add_argument(
         "--groupnum",
         type=int,
@@ -269,6 +281,22 @@ def parser_gen():
 
     args, unknown = parser.parse_known_args()
 
+    if args.pca_grouping is not None:
+        try:
+            grouping = json.loads(args.pca_grouping.read_text(encoding="utf-8"))
+            args.pca_model = grouping["model"]
+            args.group_boundaries = grouping["group_boundaries"]
+            validate_group_boundaries(args.group_boundaries, grouping["num_blocks"] // 2)
+            if grouping["groupnum"] != len(args.group_boundaries) + 1:
+                raise ValueError("PCA group count does not match its boundaries")
+            args.pca_token_sha256 = grouping["token_sha256"]
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            parser.error(f"Invalid PCA grouping {args.pca_grouping}: {error}")
+    elif args.group_boundaries is not None:
+        try:
+            validate_group_boundaries(args.group_boundaries)
+        except ValueError as error:
+            parser.error(str(error))
     if args.latency_samples < 1 or args.latency_warmup < 0 or args.latency_output_tokens < 2:
         parser.error("Latency needs >=1 prompt, >=0 warmups and >=2 output tokens")
     if args.groupnum is not None and args.groupnum < 1:
@@ -294,6 +322,8 @@ def process_args_ptq():
 
     parser = transformers.HfArgumentParser((ModelArguments, TrainingArguments))
     model_args, training_args = parser.parse_args_into_dataclasses(args=unknown_args)
+    if ptq_args.pca_grouping is not None and ptq_args.pca_model != model_args.input_model:
+        parser.error("PCA grouping was computed for a different input model")
     if training_args.fsdp or training_args.deepspeed or training_args.world_size != 1:
         parser.error("SpinQuant requires a single process without distributed training options.")
     if training_args.device.type != "cuda" or training_args.n_gpu != 1:

@@ -76,6 +76,10 @@ def ptq_model(args, model, model_args=None):
                 seqlen=2048,
                 eval_mode=False,
             )
+            if getattr(args, "pca_grouping", None) is not None:
+                if data_utils.calibration_digest(trainloader) != args.pca_token_sha256:
+                    raise ValueError("GPTQ calibration tokens differ from the PCA calibration tokens")
+                log.info("Verified GPTQ/PCA calibration tokens: %s", args.pca_token_sha256)
             if args.export_to_et:
                 # quantize lm_head and embedding with 8bit per-channel quantization with rtn for executorch
                 quantizers = gptq_utils.rtn_fwrd(

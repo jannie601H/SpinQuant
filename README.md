@@ -126,7 +126,7 @@ rotation checkpoint. Omitting the option uses the original dense transition;
 `--transition_rank 0` uses the identity ablation. The option can also be used
 without a value to select the paper's rank 32 default.
 
-The default runner runs ten Llama-3.2-1B experiments on one GPU. Each row
+The default runner runs 16 Llama-3.2-1B experiments on one GPU. Each row
 runs W4A4KV4 followed by W3A3KV3, with independent rotation training for
 100 steps at learning rate 15. Each residual transition uses rank 32.
 The model has 16 layers and 32 Attention/MLP blocks. The `gsize` suffix
@@ -139,14 +139,55 @@ counts blocks per group, while `--groupnum` specifies the number of groups.
 | Uniform, 4 blocks | `uniform_1B_4bit_gsize4` | `uniform_1B_3bit_gsize4` | `--groupnum 8` | 7 |
 | Uniform, 8 blocks | `uniform_1B_4bit_gsize8` | `uniform_1B_3bit_gsize8` | `--groupnum 4` | 3 |
 | Global | `global_1B_4bit` | `global_1B_3bit` | `--groupnum 1` | 0 |
+| PCA, mean 2 blocks | `pca_1B_4bit_gsize2` | `pca_1B_3bit_gsize2` | DP, 16 groups | 15 |
+| PCA, mean 4 blocks | `pca_1B_4bit_gsize4` | `pca_1B_3bit_gsize4` | DP, 8 groups | 7 |
+| PCA, mean 8 blocks | `pca_1B_4bit_gsize8` | `pca_1B_3bit_gsize8` | DP, 4 groups | 3 |
 
 Use `--experiments` to select individual configurations.
 
 ```bash
 python scripts/run_experiments.py --dry-run
 python scripts/run_experiments.py --experiments baseline_1B_4bit uniform_1B_4bit_gsize2
+python scripts/run_experiments.py --pca-only
 python scripts/run_experiments.py
 ```
+
+### Automatic PCA grouping
+
+Set `"grouping_method": "pca"` and `"groupnum": 8` in an experiment to request
+eight contiguous groups of variable size. Omit `grouping_method` for uniform
+groups. The runner launches `scripts/analyze_pca.py` once per model and
+calibration configuration in each invocation, before the first selected PCA
+experiment. Both bit widths share the resulting boundaries for each group
+count. Plotting requires Matplotlib (included in `requirement.txt`).
+
+PCA and GPTQ use the same WikiText-2 train sampler, seed and ordered 128
+windows of 2048 tokens. GPTQ checks the token digest before quantization.
+The analysis process uses an unrotated BF16 model with RMSNorm weights fused.
+Forward pre-hooks capture exactly the inputs of `self_attn.q_proj` and
+`mlp.gate_proj` after normalization. The code accumulates centered statistics
+across all tokens and keeps the top 16 principal components per block.
+For bases Ui and Uj, similarity is the squared Frobenius norm of UiᵀUj divided
+by 16. Dynamic programming minimizes the sum of group costs. Each cost is the
+sum of 1 − similarity over all unordered pairs in the group divided by its size.
+Singletons have zero cost. A tie selects the earliest final split at each step.
+
+Under `result/experiment(...)/pca_analysis/<configuration>/`, inspect
+
+- `calibration.json` for the model, seed, token offsets and digest, block order, timing and peak allocation
+- `pca_components.pt` and `explained_variance.csv` for the bases and explained variance ratios
+- `similarity_matrix.csv` and `similarity_map.png` for the full block matrix
+- `groupnum_<G>/grouping.json` and `grouping_map.png` for group ranges, sizes, costs, mean similarities and overlaid boundaries
+
+Boundary indices are zero-based and split **after** the indicated block.
+Training and PTQ receive the same `--pca_grouping` file. The layout is also
+saved in `R.bin` and checked during evaluation. The analysis process exits
+before training. The shared PCA and DP times appear in each associated
+`summary.csv` row and should be counted once per analysis and partition,
+respectively. PCA timing covers fusion, activation capture, decomposition
+and similarity calculation. Model loading, tokenization and plotting are excluded.
+
+### Timing and memory
 
 The training timer covers `trainer.train()`. The evaluation timer covers the
 full WikiText-2 test PPL pass, including layer transfers. Both use synchronized

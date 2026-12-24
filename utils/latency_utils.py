@@ -56,11 +56,15 @@ def benchmark_generation(model, input_ids, args):
         raise ValueError(f"Requested {count} distinct prompts, only {available} full prompts available")
 
     # Record the layout actually installed by PTQ, including the final MLP transition.
-    transitions = [
+    slots = [
         module for layer in model.model.layers
         for module in (layer.attn_low_rank_rotation, layer.mlp_low_rank_rotation)
-        if module is not None
     ]
+    installed = [i for i, module in enumerate(slots) if module is not None]
+    transitions = [slots[i] for i in installed]
+    boundaries = getattr(args, "group_boundaries", None)
+    if args.transition_rank and boundaries is not None and installed != boundaries:
+        raise RuntimeError(f"Expected transitions after blocks {boundaries}, found {installed}")
     if args.transition_rank and args.layerwise and len(transitions) != 2 * len(model.model.layers):
         raise RuntimeError("Missing layer-wise low-rank transitions")
     if any(module.basis.shape[1] != args.transition_rank for module in transitions):
@@ -83,6 +87,7 @@ def benchmark_generation(model, input_ids, args):
         "gpu": torch.cuda.get_device_name(),
         "batch_size": 1, "prompt_tokens": length, "output_tokens": output_tokens,
         "warmup": warmup, "samples": count, "low_rank_transitions": len(transitions),
+        "low_rank_transition_blocks": installed,
         "transition_rank": args.transition_rank,
         "ttft_ms": _statistics([x for x, _ in samples]),
         "ttit_ms_per_token": _statistics([y for _, y in samples]),
