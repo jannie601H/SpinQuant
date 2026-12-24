@@ -5,12 +5,15 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-import datetime
 from logging import Logger
 import time
 
+if __name__ == "__main__":
+    from utils.single_gpu import configure_single_gpu
+
+    configure_single_gpu()
+
 import torch
-import torch.distributed as dist
 from transformers import LlamaTokenizerFast
 import transformers
 from eval_utils.main import ptq_model
@@ -22,12 +25,7 @@ log: Logger = utils.get_logger("spinquant")
 
 
 def train() -> None:
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=8))
     model_args, training_args, ptq_args = process_args_ptq()
-    local_rank = utils.get_local_rank()
-
-    log.info("the rank is {}".format(local_rank))
-    torch.distributed.barrier()
 
     config = transformers.AutoConfig.from_pretrained(
         model_args.input_model, token=model_args.access_token
@@ -50,9 +48,8 @@ def train() -> None:
 
     model = ptq_model(ptq_args, model, model_args)
     model.seqlen = training_args.model_max_length
-    if local_rank == 0:
-        log.info("Model PTQ completed {}".format(model))
-        log.info("Start to load tokenizer...")
+    log.info("Model PTQ completed %s", model)
+    log.info("Start to load tokenizer...")
     tokenizer = LlamaTokenizerFast.from_pretrained(
         pretrained_model_name_or_path=model_args.input_model,
         cache_dir=training_args.cache_dir,
@@ -74,6 +71,7 @@ def train() -> None:
     )
 
     torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
     start_time = time.perf_counter()
     dataset_ppl = eval_utils.evaluator(model, testloader, utils.DEV, ptq_args)
     torch.cuda.synchronize()
@@ -84,7 +82,14 @@ def train() -> None:
 
     log.info("wiki2 ppl is: {}".format(dataset_ppl))
     log.info("Evaluation time is: {} seconds".format(evaluation_time))
-    dist.barrier()
+    log.info("Evaluation peak is: %s GiB", torch.cuda.max_memory_allocated() / 2**30)
+    if ptq_args.latency_dir:
+        from utils.latency_utils import benchmark_generation
+
+        # The PPL evaluator offloads decoder layers to CPU. Keep transfers out of timing.
+        model.eval().cuda()
+        metrics = benchmark_generation(model, testloader.input_ids, ptq_args)
+        log.info("Generation latency: %s", metrics)
 
 
 if __name__ == "__main__":

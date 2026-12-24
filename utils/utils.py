@@ -9,31 +9,17 @@
 # Licensed under Apache License 2.0.
 
 import logging
-import os
 import random
 from typing import Optional
 
 import numpy as np
 import torch
 from fast_hadamard_transform import hadamard_transform
-from torch.distributed.fsdp import (
-    FullStateDictConfig,
-)
-from torch.distributed.fsdp import (
-    FullyShardedDataParallel as PT_FSDP,
-)
-from torch.distributed.fsdp.fully_sharded_data_parallel import StateDictType
 
 # These flags disable using TensorFloat-32 tensor cores (to avoid numerical issues)
 # torch.backends.cuda.matmul.allow_tf32 = False
 # torch.backends.cudnn.allow_tf32 = False
 DEV = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-
-
-def pt_fsdp_state_dict(model: torch.nn.Module):
-    save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-    with PT_FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
-        return model.state_dict()
 
 
 class HadamardTransform(torch.autograd.Function):
@@ -106,20 +92,12 @@ def cleanup_memory(verbos=True) -> None:
     except (ValueError, KeyError):
         pass
 
-    def total_reserved_mem() -> int:
-        return sum(
-            torch.cuda.memory_reserved(device=i)
-            for i in range(torch.cuda.device_count())
-        )
-
-    memory_before = total_reserved_mem()
-
-    # gc.collect and empty cache are necessary to clean up GPU memory if the model was distributed
+    memory_before = torch.cuda.memory_reserved() if torch.cuda.is_available() else 0
     gc.collect()
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-        memory_after = total_reserved_mem()
+        memory_after = torch.cuda.memory_reserved()
         if verbos:
             logging.info(
                 f"GPU memory{caller_name}: {memory_before / (1024 ** 3):.2f} -> {memory_after / (1024 ** 3):.2f} GB"
@@ -148,28 +126,3 @@ def get_logger(logger_name: Optional[str]) -> logging.Logger:
     logger.addHandler(console_handler)
 
     return logger
-
-
-def get_local_rank() -> int:
-    if os.environ.get("LOCAL_RANK"):
-        return int(os.environ["LOCAL_RANK"])
-    else:
-        logging.warning(
-            "LOCAL_RANK from os.environ is None, fall back to get rank from torch distributed"
-        )
-        return torch.distributed.get_rank()
-
-
-def get_global_rank() -> int:
-    """
-    Get rank using torch.distributed if available. Otherwise, the RANK env var instead if initialized.
-    Returns 0 if neither condition is met.
-    """
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
-        return torch.distributed.get_rank()
-
-    environ_rank = os.environ.get("RANK", "")
-    if environ_rank.isdecimal():
-        return int(os.environ["RANK"])
-
-    return 0

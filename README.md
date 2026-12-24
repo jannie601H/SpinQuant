@@ -46,18 +46,19 @@ If you find our code useful for your research, please consider citing:
 ### 2. Steps to run:
 For the scripts here, set `output_rotation_path` `output_dir` `logging_dir` `optimized_rotation_path` to your own locations. For gated repo such as meta-llama, you can set your HF token to `access_token`.
 
-Step 1: Optimize Rotation Matrix
-* For LLaMA-2 7B/13B and LLaMA-3 8B models:  
-  bash `10_optimize_rotation.sh $model_name $w_bit $a_bit $kv_bit`  
-  e.g., `bash scripts/10_optimize_rotation.sh meta-llama/Llama-2-7b 4 4 4` for 4-bit weight 4-bit activation and 4-bit kv-cache on Llama-2-7b model.
-* For LLaMA-2 70B and LLaMA-3 70B models:  
-  bash `11_optimize_rotation_fsdp.sh $model_name $w_bit $a_bit $kv_bit`  
-  e.g., `bash scripts/11_optimize_rotation_fsdp.sh meta-llama/Llama-2-70b 4 4 4` for 4-bit weight 4-bit activation and 4-bit kv-cache on Llama-2-70b model.
+All stages use one GPU. Set `CUDA_VISIBLE_DEVICES` to the desired GPU index
+or UUID before running. The scripts default to GPU 0 and use only the first
+entry of an existing device list. CUDA exposes that GPU as `cuda:0` to Python.
+Launch the scripts directly without a distributed launcher. Model weights,
+training state and temporary buffers must fit on the selected GPU.
 
-Step 2: Run PTQ evaluation with optimized rotation
+To optimize rotations and evaluate the resulting checkpoint on GPU 1, run
 
-After obtaining the optimized_rotation, put the rotation matrix into optimized_rotation_path for evaluation.
-* `bash scripts/2_eval_ptq.sh $model_name $w_bit $a_bit $kv_bit`
+```bash
+export CUDA_VISIBLE_DEVICES=1
+bash scripts/10_optimize_rotation.sh meta-llama/Llama-3.2-1B 16 4 4
+bash scripts/2_eval_ptq.sh meta-llama/Llama-3.2-1B 4 4 4
+```
 
 ### 3. Export to ExecuTorch
 We also support exporting the quantized model to ExecuTorch, which allows us to utilize the quantization kernels and achieve real-time speedup. For more information on kernel implementation details, please see [ExecuTorch](https://pytorch.org/executorch/stable/index.html), and [ExecuTorch with SpinQuant](https://github.com/pytorch/executorch/tree/main/examples/models/llama#spinquant). We currently support 4-bit weight (set group-size to 256 for 8B model and to 32 for smaller model) and 8-bit dynamic activation quantization.
@@ -69,8 +70,7 @@ To obtain ExecuTorch-compatible quantized models, you can use the following scri
 
 We also provide an example [colab notebook](https://colab.research.google.com/gist/zxdmike/abbb2c9b0d1fd1f4ed8cdae8c02180f4) to train and export ExecuTorch compatiable Llama 3.2 models
 ### Note
-* If using GPTQ quantization method in Step 2 for quantizing both weight and activations, we optimize the rotation matrices with respect to a network where only activations are quantized.   
-  e.g. `bash 10_optimize_rotation.sh meta-llama/Llama-2-7b 16 4 4` followed by `bash 2_eval_ptq.sh meta-llama/Llama-2-7b 4 4 4` with the `--optimized_rotation_path` pointing to the rotation optimized for W16A4KV4.
+* For GPTQ evaluation, optimize rotations with 16-bit weights and the target activation and KV precision.
   
 ### Arguments 
 
@@ -126,16 +126,35 @@ rotation checkpoint. Omitting the option uses the original dense transition;
 `--transition_rank 0` uses the identity ablation. The option can also be used
 without a value to select the paper's rank 32 default.
 
-The default experiment configuration compares dense and rank-32 transitions
-with 32 groups at both 4-bit and 3-bit quantization, and includes a 4-bit
-global rotation control (one group). Rotations are trained for 100 steps at
-a learning rate of 15, once per paired condition and once for the global
-control. Each dense/rank-32 pair evaluates the same newly learned rotations:
+The default runner trains Llama-3.2-1B layer-wise rotations for 100 steps
+at learning rate 15 and evaluates rank 32 with W4A4KV4 followed by W3A3KV3.
+Use `--experiments` to select individual configurations.
 
 ```bash
 python scripts/run_experiments.py --dry-run
+python scripts/run_experiments.py --experiments baseline_1B_4bit
 python scripts/run_experiments.py
 ```
+
+The training timer covers `trainer.train()`. The evaluation timer covers the
+full WikiText-2 test PPL pass, including layer transfers. Both use synchronized
+wall time in seconds. GPTQ and generation are outside these timers.
+Peak memory in GiB is the maximum live PyTorch CUDA allocation in each phase,
+including resident tensors. The runner records the selected GPU in the
+stage logs and the `cuda_visible_devices` field of `result.json`.
+
+After PPL, generation runs on a single GPU with batch size 1. CUDA events
+measure the first greedy token (TTFT) and mean time per subsequent token
+(TTIT) with a fresh KV cache per prompt. Defaults are `--latency-warmup 20`,
+`--latency-samples 100` and `--latency-output-tokens 128` (127 decode steps).
+The first 100 non-overlapping 2048-token test windows are measured, ignoring
+EOS. Generation peak memory excludes warmup. The current implementation
+uses fake quantization. Results reflect this execution path.
+
+`latency_samples.csv` holds one row per measured prompt. `latency.json` reports
+mean, median, nearest-rank P95 and population standard deviation across prompts.
+Use `--no-latency` to skip generation. Direct `ptq.py` runs opt in with
+`--latency_dir PATH`.
 
 `EXPERIMENTS` accepts a `rotation_checkpoint` path for evaluation-only runs
 or a `learning_rate` for training followed by evaluation. Use `paired_with`

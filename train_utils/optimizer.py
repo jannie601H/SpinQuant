@@ -94,10 +94,7 @@ class SGDG(Optimizer):
         stiefel: bool = False,
         omega: int = 0,
         grad_clip=None,
-        qr_seed=None,
     ) -> None:
-        # Replicated rotations must make the same retraction choices on every rank.
-        self.qr_random = random.Random(qr_seed) if qr_seed is not None else None
         defaults = dict(
             lr=lr,
             momentum=momentum,
@@ -142,7 +139,7 @@ class SGDG(Optimizer):
                     dampening = group["dampening"]
                     nesterov = group["nesterov"]
 
-                    rand_num = (self.qr_random or random).randint(1, 101)
+                    rand_num = random.randint(1, 101)
                     if rand_num == 1:
                         unity = qr_retraction(unity)
 

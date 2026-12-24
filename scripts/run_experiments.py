@@ -5,11 +5,11 @@ Edit EXPERIMENTS below to specify each experiment's complete conditions.
 Use the Python environment containing SpinQuant's dependencies:
 
     python scripts/run_experiments.py --dry-run
-    python scripts/run_experiments.py --experiments dense_4bit rank32_4bit --dry-run
+    python scripts/run_experiments.py --experiments baseline_1B_4bit --dry-run
 
-Remove --dry-run to execute. CUDA_VISIBLE_DEVICES selects the GPUs. Use
---train-gpus N for FSDP rotation training on N GPUs; PTQ uses one GPU.
-Without --experiments, every configured entry runs.
+Remove --dry-run to execute. All stages use the first GPU listed in
+CUDA_VISIBLE_DEVICES (default 0). Run this script directly with Python.
+Without --experiments, run the two rank-32 1B baselines. Use --no-latency to skip generation.
 Each invocation creates result/experiment(YYYYMMDD_HHMMSS), using Korea time.
 It contains a subdirectory per experiment and one summary.csv for that invocation.
 --results-dir changes the parent directory containing these run folders.
@@ -43,6 +43,10 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+from utils.single_gpu import configure_single_gpu
+
 MAX_STEPS = 100
 RUN_TIMEZONE = timezone(timedelta(hours=9), "KST")
 
@@ -54,9 +58,18 @@ RUN_TIMEZONE = timezone(timedelta(hours=9), "KST")
 # rotation_checkpoint를 지정하면 기존 R.bin으로 PTQ만 진행합니다.
 # paired_with는 같은 실행에서 먼저 학습한 실험의 R.bin을 공유합니다.
 # transition_rank: None은 dense, 0은 identity, 양수는 low-rank입니다.
+BASELINES = {
+    f"baseline_1B_{bits}bit": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": bits, "a_bits": bits, "kv_bits": bits,
+        "layerwise": True, "learning_rate": 15, "transition_rank": 32,
+    }
+    for bits in (4, 3)
+}
 EXPERIMENTS = {
+    **BASELINES,
     "PCA_4bit_global": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -64,7 +77,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_gsize2": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -72,7 +85,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_gsize4": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -80,7 +93,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_gsize7": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -88,7 +101,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_gsize8": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -96,7 +109,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_gsize14": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -104,7 +117,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_gsize28": {  
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -112,7 +125,7 @@ EXPERIMENTS = {
         "learning_rate": 15,
     },
     "PCA_4bit_layerwise": {
-        "model": "meta-llama/Meta-Llama-3.2-3B",
+        "model": "meta-llama/Llama-3.2-3B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
@@ -122,18 +135,28 @@ EXPERIMENTS = {
 }
 
 TIMING_LOG_FIELDS = {
-    "train.log": {"Rotation training time": "rotation_optimize_seconds"},
+    "train.log": {
+        "Rotation training time": "rotation_optimize_seconds",
+        "Rotation training peak": "rotation_peak_allocated_gib",
+    },
     "eval.log": {
         "Rotation fuse time": "rotation_fusion_seconds",
         "Evaluation time": "evaluation_seconds",
+        "Evaluation peak": "evaluation_peak_allocated_gib",
     },
 }
 TIMING_FIELDS = [field for labels in TIMING_LOG_FIELDS.values() for field in labels.values()]
 
+LATENCY_FIELDS = [
+    f"{metric}_{stat}" for metric in ("ttft_ms", "ttit_ms_per_token")
+    for stat in ("mean", "median", "p95", "std")
+] + ["generation_peak_allocated_gib", "low_rank_transitions"]
+
 SUMMARY_FIELDS = [
     "experiment", "model", "w_bits", "a_bits", "kv_bits", "groupnum", "layerwise",
-    "learning_rate", "max_steps", "seed", "transition_rank", "status", "final_ppl",
-    "started_at", "finished_at", "duration_seconds", *TIMING_FIELDS, "rotation_path", "result_dir", "error",
+    "learning_rate", "max_steps", "seed", "transition_rank", "cuda_visible_devices", "status", "final_ppl",
+    "started_at", "finished_at", "duration_seconds", *TIMING_FIELDS, *LATENCY_FIELDS,
+    "rotation_path", "result_dir", "error",
 ]
 
 
@@ -147,17 +170,17 @@ def parse_args(argv=None):
     )
     parser.add_argument("--seed", type=int, default=0, help="Rotation/PTQ seed (Trainer seed stays 42)")
     parser.add_argument("--eval-batch-size", type=int, default=4)
-    parser.add_argument(
-        "--train-gpus", type=int, default=1,
-        help="Number of GPUs for rotation training; values greater than 1 enable FSDP",
-    )
+    parser.add_argument("--latency", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--latency-samples", type=int, default=100)
+    parser.add_argument("--latency-warmup", type=int, default=20)
+    parser.add_argument("--latency-output-tokens", type=int, default=128)
     parser.add_argument(
         "--transition-rank", type=int, nargs="?", const=32, default=None,
         help="Override the configured PTQ transition rank (flag alone for rank 32, 0 for identity)",
     )
     parser.add_argument(
-        "--kv-groupsize", type=int, default=128,
-        help="Default: %(default)s. K requires the model head dimension or -1 (token-wise).",
+        "--kv-groupsize", type=int, default=None,
+        help="Default: 64 for Llama-3.2-1B, 128 otherwise. Use -1 for token-wise K.",
     )
     parser.add_argument(
         "--results-dir", type=Path, default=ROOT / "result",
@@ -169,11 +192,11 @@ def parse_args(argv=None):
         parser.error("--seed must be between 0 and 2**32 - 1")
     if args.eval_batch_size < 1:
         parser.error("--eval-batch-size must be positive")
-    if args.train_gpus < 1:
-        parser.error("--train-gpus must be positive")
     if args.transition_rank is not None and args.transition_rank < 0:
         parser.error("--transition-rank must be nonnegative")
-    if args.kv_groupsize != -1 and args.kv_groupsize < 1:
+    if args.latency_samples < 1 or args.latency_warmup < 0 or args.latency_output_tokens < 2:
+        parser.error("Latency needs >=1 prompt, >=0 warmups and >=2 output tokens")
+    if args.kv_groupsize not in (None, -1) and args.kv_groupsize < 1:
         parser.error("--kv-groupsize must be positive or -1")
     args.results_dir = args.results_dir.resolve()
     return args
@@ -182,7 +205,7 @@ def parse_args(argv=None):
 def conditions(args):
     required = {"model", "w_bits", "a_bits", "kv_bits"}
     optional = {"transition_rank", "paired_with"}
-    selected = set(args.experiments) if args.experiments else set(EXPERIMENTS)
+    selected = set(args.experiments or BASELINES)
     if not selected:
         raise ValueError("EXPERIMENTS is empty; define at least one experiment")
     for name, definition in EXPERIMENTS.items():
@@ -253,6 +276,9 @@ def conditions(args):
                 config.pop("paired_with")
         if Path(config["model"]).is_dir():
             config["model"] = str(Path(config["model"]).resolve())
+        config["kv_groupsize"] = args.kv_groupsize or (
+            64 if Path(config["model"]).name == "Llama-3.2-1B" else 128
+        )
         yield config
 
 
@@ -276,10 +302,6 @@ def create_run_directory(results_dir, dry_run=False):
 
 
 def commands(config, directory, args):
-    # Use this interpreter for both torchrun and its worker, so the active
-    # environment supplies all dependencies. --standalone allocates a free port.
-    launcher = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1", "--nproc_per_node=1"]
-    train_launcher = launcher[:-1] + [f"--nproc_per_node={args.train_gpus}"]
     layout = (
         ["--groupnum", str(config["groupnum"])]
         if "groupnum" in config else
@@ -293,29 +315,24 @@ def commands(config, directory, args):
         "--k_bits", str(config["kv_bits"]), "--v_bits", str(config["kv_bits"]),
         *layout,
         "--w_clip", "--a_asym", "--k_asym", "--v_asym",
-        "--k_groupsize", str(args.kv_groupsize), "--v_groupsize", str(args.kv_groupsize),
+        "--k_groupsize", str(config["kv_groupsize"]), "--v_groupsize", str(config["kv_groupsize"]),
         "--report_to", "none",
     ]
     stages = {}
     rotation = config.get("rotation_checkpoint", directory / "R.bin")
     if "rotation_checkpoint" not in config:
-        stages["train"] = train_launcher + [str(ROOT / "optimize_rotation.py")] + common + [
+        stages["train"] = [sys.executable, str(ROOT / "optimize_rotation.py")] + common + [
             "--w_bits", "16",
             "--output_rotation_path", str(directory),
             "--output_dir", str(directory / "output"),
             "--logging_dir", str(directory / "logs"),
-            "--log_on_each_node", "False", "--per_device_train_batch_size", "1",
+            "--per_device_train_batch_size", "1",
             "--logging_steps", "1", "--learning_rate", str(config["learning_rate"]),
             "--weight_decay", "0.", "--lr_scheduler_type", "cosine",
             "--gradient_checkpointing", "True", "--max_steps", str(MAX_STEPS),
             "--save_strategy", "no", "--disable_tqdm", "True",
         ]
-        if args.train_gpus > 1:
-            stages["train"] += [
-                "--fsdp", "full_shard auto_wrap",
-                "--fsdp_transformer_layer_cls_to_wrap", "LlamaDecoderLayer",
-            ]
-    evaluate = launcher + [str(ROOT / "ptq.py")] + common + [
+    evaluate = [sys.executable, str(ROOT / "ptq.py")] + common + [
         "--w_bits", str(config["w_bits"]), "--no-w_rtn",
         "--output_dir", str(directory / "eval_output"),
         "--logging_dir", str(directory / "eval_logs"),
@@ -325,6 +342,12 @@ def commands(config, directory, args):
     ]
     if config.get("transition_rank") is not None:
         evaluate += ["--transition_rank", str(config["transition_rank"])]
+    if args.latency:
+        evaluate += [
+            "--latency_dir", str(directory), "--latency_samples", str(args.latency_samples),
+            "--latency_warmup", str(args.latency_warmup),
+            "--latency_output_tokens", str(args.latency_output_tokens),
+        ]
     stages["eval"] = evaluate
     return stages
 
@@ -367,11 +390,11 @@ def code_version():
 def run_stage(command, log_path, stage):
     print(f"  {stage}: {log_path}", flush=True)
     with log_path.open("w", encoding="utf-8") as log:
-        log.write(f"# started_at: {now()}\n# cwd: {ROOT}\n# command: {shlex.join(command)}\n\n")
+        log.write(f"# started_at: {now()}\n# cwd: {ROOT}\n"
+                  f"# CUDA_VISIBLE_DEVICES: {os.environ['CUDA_VISIBLE_DEVICES']}\n"
+                  f"# command: {shlex.join(command)}\n\n")
         log.flush()
         environment = dict(os.environ, PYTHONUNBUFFERED="1")
-        # PyTorch honors this variable when choosing the worker interpreter.
-        environment["PYTHON_EXEC"] = sys.executable
         process = subprocess.Popen(
             command, cwd=ROOT, env=environment, stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True,
@@ -379,7 +402,7 @@ def run_stage(command, log_path, stage):
         try:
             return process.wait()
         except BaseException:
-            # A terminal interrupt must not leave torchrun/GPU workers running.
+            # Stop the stage and any data-loading workers together.
             try:
                 os.killpg(process.pid, signal.SIGTERM)
             except ProcessLookupError:
@@ -419,7 +442,8 @@ def read_timings(directory):
         with path.open(encoding="utf-8", errors="replace") as log:
             for line in log:
                 for label, field in labels.items():
-                    match = re.search(re.escape(label) + r" is:\s*(\S+)\s+seconds\b", line)
+                    unit = "GiB" if field.endswith("_gib") else "seconds"
+                    match = re.search(re.escape(label) + rf" is:\s*(\S+)\s+{unit}\b", line)
                     if match:
                         try:
                             value = float(match.group(1))
@@ -439,7 +463,7 @@ def run_experiment(config, directory, args, version):
         "experiment": config["name"], "conditions": config,
         "status": "training" if stage == "train" else "evaluating", "final_ppl": None, "error": None,
         "started_at": now(), "finished_at": None, "duration_seconds": None,
-        **dict.fromkeys(TIMING_FIELDS),
+        **dict.fromkeys(TIMING_FIELDS + LATENCY_FIELDS),
         "result_dir": str(directory), "rotation_path": config.get("rotation_checkpoint"),
         "return_codes": {"train": None, "eval": None},
         "commands": stage_commands,
@@ -450,7 +474,7 @@ def run_experiment(config, directory, args, version):
             "weight_quantization": "gptq" if config["w_bits"] < 16 else "none",
             "calibration_samples": 128,
         },
-        "settings": {"trainer_seed": 42, "kv_groupsize": args.kv_groupsize, "train_gpus": args.train_gpus},
+        "settings": {"trainer_seed": 42, "kv_groupsize": config["kv_groupsize"]},
         "code": version, "python": sys.executable,
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
     }
@@ -478,14 +502,23 @@ def run_experiment(config, directory, args, version):
         write_result(directory, result)
         code = run_stage(result["commands"][stage], directory / "eval.log", stage)
         result["return_codes"][stage] = code
+        # Preserve a completed PPL if a later generation benchmark fails.
+        result["final_ppl"] = read_ppl(directory / "eval.log")
         if code != 0:
             raise RuntimeError(f"Evaluation exited with code {code}; see eval.log")
-        result["final_ppl"] = read_ppl(directory / "eval.log")
+        if args.latency:
+            latency = json.loads((directory / "latency.json").read_text(encoding="utf-8"))
+            result["latency"] = latency
+            for metric in ("ttft_ms", "ttit_ms_per_token"):
+                for stat, value in latency[metric].items():
+                    result[f"{metric}_{stat}"] = value
+            for field in ("generation_peak_allocated_gib", "low_rank_transitions"):
+                result[field] = latency[field]
         result["status"] = "success"
     except KeyboardInterrupt:
         result["status"] = "interrupted"
         result["error"] = f"Interrupted during {stage}"
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, KeyError) as error:
         result["status"] = f"{stage}_failed"
         result["error"] = str(error)
     finally:
@@ -500,6 +533,7 @@ def run_experiment(config, directory, args, version):
 
 def main(argv=None):
     args = parse_args(argv)
+    device = configure_single_gpu()
     try:
         experiments = list(conditions(args))
     except ValueError as error:
@@ -510,7 +544,7 @@ def main(argv=None):
         return 1
     version = code_version() if not args.dry_run else None
     run_directory = create_run_directory(args.results_dir, dry_run=args.dry_run)
-    print(f"{len(experiments)} experiments; results={run_directory}", flush=True)
+    print(f"CUDA_VISIBLE_DEVICES={device} | {len(experiments)} experiments | results={run_directory}", flush=True)
     failed = 0
     for index, config in enumerate(experiments, 1):
         directory = run_directory / config["name"]

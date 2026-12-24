@@ -5,19 +5,21 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-import datetime
 import os
 from logging import Logger
 import re
 import time
 
+if __name__ == "__main__":
+    from utils.single_gpu import configure_single_gpu
+
+    configure_single_gpu()
+
 import datasets
 import torch
-import torch.distributed as dist
 from torch import nn
 from transformers import LlamaTokenizerFast, Trainer, default_data_collator
 import transformers
-from train_utils.fsdp_trainer import FSDPTrainer
 from train_utils.main import prepare_model
 from train_utils.modeling_llama_quant import LlamaForCausalLM as LlamaForCausalLMQuant
 from train_utils.optimizer import SGDG
@@ -25,7 +27,7 @@ from utils.data_utils import CustomJsonDataset
 from utils.hadamard_utils import random_hadamard_matrix
 from utils.process_args import process_args_ptq
 from utils.rotation_groups import METADATA_KEY, rotation_group_indices, rotation_group_metadata
-from utils.utils import get_local_rank, get_logger, pt_fsdp_state_dict
+from utils.utils import get_logger
 
 log: Logger = get_logger("spinquant")
 
@@ -43,13 +45,7 @@ class RotateModule(nn.Module):
 
 
 def train() -> None:
-    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=8))
     model_args, training_args, ptq_args = process_args_ptq()
-    local_rank = get_local_rank()
-
-    log.info("the rank is {}".format(local_rank))
-    torch.distributed.barrier()
 
     config = transformers.AutoConfig.from_pretrained(
         model_args.input_model, token=model_args.access_token
@@ -100,9 +96,8 @@ def train() -> None:
             model.config.hidden_size // model.config.num_attention_heads, "cuda"
         )
         model.model.layers[i].self_attn.R2 = RotateModule(R2)
-    if local_rank == 0:
-        log.info("Model init completed for training {}".format(model))
-        log.info("Start to load tokenizer...")
+    log.info("Model init completed for training %s", model)
+    log.info("Start to load tokenizer...")
     tokenizer = LlamaTokenizerFast.from_pretrained(
         pretrained_model_name_or_path=model_args.input_model,
         cache_dir=training_args.cache_dir,
@@ -137,17 +132,8 @@ def train() -> None:
     ]
 
     model.seqlen = training_args.model_max_length
-    use_fsdp = bool(training_args.fsdp)
-    optimizer = SGDG(
-        trainable_parameters, lr=training_args.learning_rate, stiefel=True,
-        qr_seed=training_args.seed if use_fsdp else None,
-    )
-    MyTrainer = Trainer
-    # Use FSDP to shard the frozen model during rotation training.
-    if use_fsdp:
-        MyTrainer = FSDPTrainer
-
-    trainer = MyTrainer(
+    optimizer = SGDG(trainable_parameters, lr=training_args.learning_rate, stiefel=True)
+    trainer = Trainer(
         model=model,
         tokenizer=tokenizer,
         args=training_args,
@@ -156,26 +142,20 @@ def train() -> None:
         data_collator=default_data_collator,
         optimizers=(optimizer, None),
     )
-    torch.distributed.barrier()    
     torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
     start_time = time.perf_counter()
     trainer.train()
     torch.cuda.synchronize()
     end_time = time.perf_counter()
 
-    # log the rotation training time
-    rotation_training_time = end_time - start_time
-    log.info("Rotation training time is: {} seconds".format(rotation_training_time))
-
-    if use_fsdp:
-        cpu_state = pt_fsdp_state_dict(trainer.model)
-    else:
-        cpu_state = trainer.model.state_dict()
+    log.info("Rotation training time is: %s seconds", end_time - start_time)
+    log.info("Rotation training peak is: %s GiB", torch.cuda.max_memory_allocated() / 2**30)
 
     # Save each group once, together with the layout used by training/evaluation.
     R_dict = {
         key.replace(".weight", ""): value
-        for key, value in cpu_state.items()
+        for key, value in trainer.model.state_dict().items()
         if (
             "R1.weight" in key
             or "self_attn.R2" in key
@@ -184,19 +164,9 @@ def train() -> None:
     }
     if ptq_args.groupnum is not None:
         R_dict[METADATA_KEY] = rotation_group_metadata(config.num_hidden_layers, ptq_args.groupnum)
-    if local_rank == 0:
-        os.makedirs(model_args.output_rotation_path, exist_ok=True)
-        path = os.path.join(model_args.output_rotation_path, "R.bin")
-        torch.save(
-            R_dict,
-            path,
-        )
-    dist.barrier()
+    os.makedirs(model_args.output_rotation_path, exist_ok=True)
+    torch.save(R_dict, os.path.join(model_args.output_rotation_path, "R.bin"))
 
 
 if __name__ == "__main__":
-    try:
-        train()
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+    train()

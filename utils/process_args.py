@@ -253,6 +253,10 @@ def parser_gen():
     )
 
     # Experiments Arguments
+    parser.add_argument("--latency_dir", help="Benchmark cached generation and write results here after PPL.")
+    parser.add_argument("--latency_samples", type=int, default=100)
+    parser.add_argument("--latency_warmup", type=int, default=20)
+    parser.add_argument("--latency_output_tokens", type=int, default=128)
     parser.add_argument(
         "--capture_layer_io",
         action=argparse.BooleanOptionalAction,
@@ -265,6 +269,8 @@ def parser_gen():
 
     args, unknown = parser.parse_known_args()
 
+    if args.latency_samples < 1 or args.latency_warmup < 0 or args.latency_output_tokens < 2:
+        parser.error("Latency needs >=1 prompt, >=0 warmups and >=2 output tokens")
     if args.groupnum is not None and args.groupnum < 1:
         parser.error("--groupnum must be positive")
     if args.transition_rank is not None:
@@ -284,12 +290,14 @@ def parser_gen():
 
 
 def process_args_ptq():
-    ptq_args = None
-
     ptq_args, unknown_args = parser_gen()
 
     parser = transformers.HfArgumentParser((ModelArguments, TrainingArguments))
     model_args, training_args = parser.parse_args_into_dataclasses(args=unknown_args)
+    if training_args.fsdp or training_args.deepspeed or training_args.world_size != 1:
+        parser.error("SpinQuant requires a single process without distributed training options.")
+    if training_args.device.type != "cuda" or training_args.n_gpu != 1:
+        parser.error("SpinQuant requires one visible CUDA GPU. Check CUDA_VISIBLE_DEVICES.")
     if model_args.optimized_rotation_path is not None:
         ptq_args.optimized_rotation_path = model_args.optimized_rotation_path
     else:
