@@ -126,13 +126,25 @@ rotation checkpoint. Omitting the option uses the original dense transition;
 `--transition_rank 0` uses the identity ablation. The option can also be used
 without a value to select the paper's rank 32 default.
 
-The default runner trains Llama-3.2-1B layer-wise rotations for 100 steps
-at learning rate 15 and evaluates rank 32 with W4A4KV4 followed by W3A3KV3.
+The default runner runs ten Llama-3.2-1B experiments on one GPU. Each row
+runs W4A4KV4 followed by W3A3KV3, with independent rotation training for
+100 steps at learning rate 15. Each residual transition uses rank 32.
+The model has 16 layers and 32 Attention/MLP blocks. The `gsize` suffix
+counts blocks per group, while `--groupnum` specifies the number of groups.
+
+| Layout | 4-bit experiment | 3-bit experiment | Layout argument | Transitions |
+| --- | --- | --- | --- | ---: |
+| Layer-wise | `baseline_1B_4bit` | `baseline_1B_3bit` | `--layerwise` | 32 |
+| Uniform, 2 blocks | `uniform_1B_4bit_gsize2` | `uniform_1B_3bit_gsize2` | `--groupnum 16` | 15 |
+| Uniform, 4 blocks | `uniform_1B_4bit_gsize4` | `uniform_1B_3bit_gsize4` | `--groupnum 8` | 7 |
+| Uniform, 8 blocks | `uniform_1B_4bit_gsize8` | `uniform_1B_3bit_gsize8` | `--groupnum 4` | 3 |
+| Global | `global_1B_4bit` | `global_1B_3bit` | `--groupnum 1` | 0 |
+
 Use `--experiments` to select individual configurations.
 
 ```bash
 python scripts/run_experiments.py --dry-run
-python scripts/run_experiments.py --experiments baseline_1B_4bit
+python scripts/run_experiments.py --experiments baseline_1B_4bit uniform_1B_4bit_gsize2
 python scripts/run_experiments.py
 ```
 

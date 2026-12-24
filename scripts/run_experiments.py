@@ -9,7 +9,8 @@ Use the Python environment containing SpinQuant's dependencies:
 
 Remove --dry-run to execute. All stages use the first GPU listed in
 CUDA_VISIBLE_DEVICES (default 0). Run this script directly with Python.
-Without --experiments, run the two rank-32 1B baselines. Use --no-latency to skip generation.
+Without --experiments, run all ten Llama-3.2-1B experiments (4 and 3 bits):
+layer-wise, uniform groups of 2/4/8 blocks, and global. Use --no-latency to skip generation.
 Each invocation creates result/experiment(YYYYMMDD_HHMMSS), using Korea time.
 It contains a subdirectory per experiment and one summary.csv for that invocation.
 --results-dir changes the parent directory containing these run folders.
@@ -50,88 +51,107 @@ from utils.single_gpu import configure_single_gpu
 MAX_STEPS = 100
 RUN_TIMEZONE = timezone(timedelta(hours=9), "KST")
 
-# 실행할 실험을 아래에 직접 정의합니다. 각 항목은 한 번씩, 작성 순서대로 실행됩니다.
-# model은 Hugging Face 모델 ID 또는 로컬 모델 디렉터리입니다.
-# groupnum은 Attention/MLP block을 나눌 그룹 개수입니다 (1B: 1, 2, 4, 8, 16, 32).
-# groupnum 대신 layerwise를 지정할 수 있습니다: True는 기존 full layer-wise, False는 global.
-# groupnum과 layerwise 중 정확히 하나만 지정해야 합니다.
-# rotation_checkpoint를 지정하면 기존 R.bin으로 PTQ만 진행합니다.
-# paired_with는 같은 실행에서 먼저 학습한 실험의 R.bin을 공유합니다.
-# transition_rank: None은 dense, 0은 identity, 양수는 low-rank입니다.
-BASELINES = {
-    f"baseline_1B_{bits}bit": {
-        "model": "meta-llama/Llama-3.2-1B",
-        "w_bits": bits, "a_bits": bits, "kv_bits": bits,
-        "layerwise": True, "learning_rate": 15, "transition_rank": 32,
-    }
-    for bits in (4, 3)
-}
+# 아래 순서대로 실행합니다. gsize는 그룹당 블록 수, groupnum은 그룹 개수입니다.
 EXPERIMENTS = {
-    **BASELINES,
-    "PCA_4bit_global": {
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 1,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_gsize2": {
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 2,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_gsize4": {
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 4,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_gsize7": {
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 7,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_gsize8": {
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 8,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_gsize14": {
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 14,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_gsize28": {  
-        "model": "meta-llama/Llama-3.2-3B",
-        "w_bits": 4,
-        "a_bits": 4,
-        "kv_bits": 4,
-        "groupnum": 28,
-        "learning_rate": 15,
-    },
-    "PCA_4bit_layerwise": {
-        "model": "meta-llama/Llama-3.2-3B",
+    # Layer-wise baseline
+    "baseline_1B_4bit": {
+        "model": "meta-llama/Llama-3.2-1B",
         "w_bits": 4,
         "a_bits": 4,
         "kv_bits": 4,
         "layerwise": True,
         "learning_rate": 15,
-    }
+        "transition_rank": 32,
+    },
+    "baseline_1B_3bit": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "layerwise": True,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+
+    # Uniform · 2블록씩 16개 그룹
+    "uniform_1B_4bit_gsize2": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 16,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "uniform_1B_3bit_gsize2": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "groupnum": 16,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+
+    # Uniform · 4블록씩 8개 그룹
+    "uniform_1B_4bit_gsize4": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 8,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "uniform_1B_3bit_gsize4": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "groupnum": 8,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+
+    # Uniform · 8블록씩 4개 그룹
+    "uniform_1B_4bit_gsize8": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 4,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "uniform_1B_3bit_gsize8": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "groupnum": 4,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+
+    # Global
+    "global_1B_4bit": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 4,
+        "a_bits": 4,
+        "kv_bits": 4,
+        "groupnum": 1,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
+    "global_1B_3bit": {
+        "model": "meta-llama/Llama-3.2-1B",
+        "w_bits": 3,
+        "a_bits": 3,
+        "kv_bits": 3,
+        "groupnum": 1,
+        "learning_rate": 15,
+        "transition_rank": 32,
+    },
 }
 
 TIMING_LOG_FIELDS = {
@@ -205,7 +225,7 @@ def parse_args(argv=None):
 def conditions(args):
     required = {"model", "w_bits", "a_bits", "kv_bits"}
     optional = {"transition_rank", "paired_with"}
-    selected = set(args.experiments or BASELINES)
+    selected = set(args.experiments or EXPERIMENTS)
     if not selected:
         raise ValueError("EXPERIMENTS is empty; define at least one experiment")
     for name, definition in EXPERIMENTS.items():
